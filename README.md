@@ -98,6 +98,77 @@ dualde does not fit a Potts model. For a new protein:
 
 ---
 
+## From sequence alone
+
+The route above starts from tables you supply. The `dualde.pipeline` module
+runs the whole thing from a sequence instead, in five stages:
+
+| Stage | In | Out | Cost |
+|-------|----|-----|------|
+| `align` | query sequence | `msa/<name>.a3m` | light CPU, hours waiting on the ColabFold MMseqs2 API |
+| `couplings` | the a3m | coupling graph, remapped homologous structures, single mutant matrix | **heavy** — plmc scales with (sequences) × (length)² |
+| `stability` | structure + sequence | `scores/<pdb>_spurs.csv` | heavy — a torch model |
+| `deconvolve` | the two score tables | `deconvolution/merged.csv` | light |
+| `route` | graph + scores | `routing/paths.csv` | light |
+
+```bash
+python -m dualde stages          # the table above, at the terminal
+python -m dualde run \
+    --config examples/NUDT15_HUMAN/config.json \
+    --sequence examples/NUDT15_HUMAN/NUDT15_HUMAN.fasta \
+    --run-dir runs/NUDT15 \
+    --source-positions 15,16,34,37-38,44-49,67,83,88,90,92,94,116
+```
+
+Stages skip themselves when their output already exists, and `--stages` takes
+a subset, so the normal way to drive a real protein is several invocations
+against one `--run-dir` — the light stages wherever you are, `couplings` and
+`stability` submitted to a compute node.
+
+`couplings` needs SIFTS (`--sifts-mapping-table`, `--sifts-sequence-db`) and
+a `plmc` binary; it is the `compare` stage that uses SIFTS, to remap
+homologous structures onto the query numbering.
+
+### Working without a DMS
+
+`EVmutation_neg_spurs_model` is built from predictions rather than
+measurements. That substitution works only because both axes put wild type at
+zero — EVcouplings mutation effects are log-odds against the wild-type
+sequence, and a SPURS ΔΔ*G* is a difference from the wild-type structure — so
+`activity_wt` and `abundance_wt` default to `0.0` here, not the `0.45` the
+DMS-backed example uses. Read the `activity` column as predicted *fitness*,
+not catalytic activity: it still has the stability signal folded into it,
+which is exactly what the deconvolution separates.
+
+On NUDT15 the generated evolutionary scores match the shipped ones at
+Spearman ρ = 0.91, and predict the experimental DMS about equally well
+(activity ρ = 0.595 generated vs 0.605 shipped; stability 0.437 vs 0.450).
+
+### Giving the active site directly
+
+`--source-positions` names the active-site residues, in the **coupling
+graph's numbering**, and skips the ligand lookup entirely. Use it when the
+site is known from the literature, or when no homologous structure resolves
+the ligand.
+
+The graph covers only the alignment columns that survive
+`minimum_column_coverage` (default 70), so it is usually narrower than the
+full sequence — on the regenerated NUDT15 run it spans 13–129, and positions
+135–138 of that protein's active site simply are not in it. dualde warns and
+names the positions it had to drop, and refuses outright if none of them are
+in the graph, which is what a PDB-versus-UniProt numbering mistake looks
+like. Lowering `minimum_column_coverage` widens the graph at the cost of
+including poorly aligned columns.
+
+Deriving sources from ligand contacts instead still needs a contacts table
+(`contacts/contacts.csv` under the run directory); building one is the
+`dualde.contacts` + `dualde.mapping` route described in the next section, and
+the pipeline does not do it for you. Without that table `minimum_distance` is
+NaN and `functional_site` is `False` everywhere, which is why sources should
+come from `--source-positions` on a structure-free run.
+
+---
+
 ## Applying dualde to a new protein
 
 Copy `examples/NUDT15_HUMAN/` (or start an empty `examples/<id>/` tree) and
