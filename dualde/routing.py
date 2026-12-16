@@ -238,35 +238,55 @@ def select_path_endpoints(
     active_site_ligands,
     score_col,
     low_score_percentile=1.0,
+    source_positions=None,
 ):
     """
     Sources = functional positions contacting active_site_ligands.
     Targets = unique positions among the bottom low_score_percentile% of score_col.
+
+    Pass ``source_positions`` to name the active-site residues directly, as
+    sequence positions in the same numbering as the coupling table. Then the
+    ligand lookup is skipped entirely and ``functional_residues_df`` may be
+    None -- useful when the active site is known from the literature, or when
+    the ligand of interest is not resolved in any homologous structure.
     """
-    active_site_ligands = set(active_site_ligands)
+    active_site_ligands = set(active_site_ligands or ())
 
     if score_col not in df_scores.columns:
         raise ValueError(f"score_col '{score_col}' not in df_scores")
 
-    if "contact_type" in functional_residues_df.columns:
-        ligand_rows = functional_residues_df.loc[
-            functional_residues_df["contact_type"].astype(str) == "ligand"
-        ]
-        name_source = ligand_rows if not ligand_rows.empty else functional_residues_df
+    if source_positions is not None:
+        active_site_positions = sorted({int(p) for p in source_positions})
+        if not active_site_positions:
+            raise ValueError("source_positions was given but empty")
+        ligands_present, unknown = [], []
+    elif functional_residues_df is None:
+        raise ValueError(
+            "need either functional_residues_df (+ active_site_ligands) or "
+            "source_positions"
+        )
     else:
-        name_source = functional_residues_df
-    ligands_present = sorted(name_source["residue_name"].dropna().unique())
-    unknown = sorted(active_site_ligands - set(ligands_present))
+        if "contact_type" in functional_residues_df.columns:
+            ligand_rows = functional_residues_df.loc[
+                functional_residues_df["contact_type"].astype(str) == "ligand"
+            ]
+            name_source = (
+                ligand_rows if not ligand_rows.empty else functional_residues_df
+            )
+        else:
+            name_source = functional_residues_df
+        ligands_present = sorted(name_source["residue_name"].dropna().unique())
+        unknown = sorted(active_site_ligands - set(ligands_present))
 
-    active_site_positions = sorted(
-        {
-            int(p)
-            for p in functional_residues_df.loc[
-                functional_residues_df["residue_name"].isin(active_site_ligands),
-                "target_pos",
-            ].unique()
-        }
-    )
+        active_site_positions = sorted(
+            {
+                int(p)
+                for p in functional_residues_df.loc[
+                    functional_residues_df["residue_name"].isin(active_site_ligands),
+                    "target_pos",
+                ].unique()
+            }
+        )
 
     n_take = max(1, math.floor(len(df_scores) * float(low_score_percentile) / 100.0))
     bottom = df_scores.dropna(subset=[score_col]).nsmallest(n_take, score_col)
@@ -277,6 +297,7 @@ def select_path_endpoints(
         "ligands_requested": sorted(active_site_ligands),
         "ligands_present_in_file": ligands_present,
         "ligands_requested_but_absent": unknown,
+        "sources_given_directly": source_positions is not None,
         "n_active_site_sources": len(active_site_positions),
         "n_bottom_mutants": len(bottom),
         "n_targets": len(target_positions),
@@ -394,14 +415,26 @@ def run_information_transfer_pipeline(
     functional_dist_cutoff=3.5,
     seq_len=None,
     verbose=True,
+    source_positions=None,
+    prepared_scores=False,
 ):
-    """End-to-end: scores → couplings grid → endpoints → paths_df."""
-    df_scores = prepare_scores_df(
-        all_merged_df,
-        activity_wt=activity_wt,
-        abundance_wt=abundance_wt,
-        functional_dist_cutoff=functional_dist_cutoff,
-    )
+    """End-to-end: scores → couplings grid → endpoints → paths_df.
+
+    ``source_positions`` names the active-site residues directly instead of
+    deriving them from ligand contacts; then ``functional_residues_file`` may
+    be None. ``prepared_scores=True`` says ``all_merged_df`` already carries
+    ``sbi_membership`` and ``functional_site``, which is the case for a
+    prediction-only run where there is no ``minimum_distance`` to threshold.
+    """
+    if prepared_scores:
+        df_scores = all_merged_df
+    else:
+        df_scores = prepare_scores_df(
+            all_merged_df,
+            activity_wt=activity_wt,
+            abundance_wt=abundance_wt,
+            functional_dist_cutoff=functional_dist_cutoff,
+        )
 
     coupling_grid, coup_raw, coupling_meta = load_coupling_grid(
         couplings_file,
@@ -409,10 +442,13 @@ def run_information_transfer_pipeline(
         seq_len=seq_len,
     )
 
-    functional_residues_df = load_functional_residues(
-        functional_residues_file,
-        functional_dist_cutoff=functional_dist_cutoff,
-    )
+    if functional_residues_file is None:
+        functional_residues_df = None
+    else:
+        functional_residues_df = load_functional_residues(
+            functional_residues_file,
+            functional_dist_cutoff=functional_dist_cutoff,
+        )
 
     sources, targets, endpoint_checks = select_path_endpoints(
         df_scores=df_scores,
@@ -420,6 +456,7 @@ def run_information_transfer_pipeline(
         active_site_ligands=active_site_ligands,
         score_col=score_col,
         low_score_percentile=low_score_percentile,
+        source_positions=source_positions,
     )
 
     if len(sources) == 0:

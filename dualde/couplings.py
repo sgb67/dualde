@@ -47,6 +47,7 @@ __all__ = [
     "build_config",
     "find_sample_config",
     "iter_a3m",
+    "read_mutation_matrix",
     "run_couplings",
 ]
 
@@ -238,6 +239,7 @@ def build_config(
     max_num_hits: int = 25,
     distance_cutoff: float = 5.0,
     scoring_model: str = "skewnormal",
+    run_mutate: bool = True,
     cpu: int = 2,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -267,6 +269,8 @@ def build_config(
 
     config["pipeline"] = "protein_monomer"
     config["stages"] = ["align", "couplings", "compare"]
+    if run_mutate:
+        config["stages"].append("mutate")
 
     config["global"].update(
         prefix=str(prefix),
@@ -307,6 +311,15 @@ def build_config(
         # no local PDB mirror: structures are fetched from RCSB on demand
         pdb_mmtf_dir=None,
     )
+
+    # The mutate stage supplies the evolutionary axis of the deconvolution.
+    # With mutation_dataset_file left empty it still writes the full single
+    # mutant matrix (<prefix>_single_mutant_matrix.csv) carrying
+    # prediction_epistatic and prediction_independent, with wild type at 0 --
+    # the same reference point SPURS uses, which is what lets the two be
+    # compared without a DMS to calibrate against.
+    if run_mutate:
+        config["mutate"].update(protocol="standard", mutation_dataset_file=None)
 
     config["databases"].update(
         sifts_mapping_table=str(sifts_mapping_table),
@@ -353,3 +366,57 @@ def run_couplings(config: dict[str, Any], logger: Callable[[str], None] = print)
     outcfg = execute(**config)
     logger("[couplings] done")
     return outcfg
+
+
+def read_mutation_matrix(
+    path: str | Path,
+    *,
+    evo_col: str = "prediction_epistatic",
+) -> "pd.DataFrame":
+    """Load the mutate stage's single mutant matrix.
+
+    EVcouplings writes ``<prefix>_single_mutant_matrix.csv`` with columns
+    ``segment, mutant, pos, wt, subs, frequency, column_conservation,
+    prediction_epistatic, prediction_independent``. Mutants are formatted
+    ``A100V``, which is what :func:`dualde.deconvolution.parse_mutant`
+    expects, so the table joins straight onto a SPURS scan.
+
+    Both prediction columns are log-odds relative to the wild type, so wild
+    type sits at 0 and negative means predicted-deleterious.
+
+    Parameters
+    ----------
+    path
+        Path to the single mutant matrix CSV.
+    evo_col
+        Which prediction to expose as ``evo``. The epistatic model is the
+        one that uses the couplings; ``prediction_independent`` is the
+        site-independent baseline and is kept alongside either way.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The table with an added ``evo`` column aliasing ``evo_col``, and
+        ``target_pos`` as an integer position.
+    """
+    import pandas as pd
+
+    df = pd.read_csv(path)
+    missing = {"mutant", "pos", "wt", "subs"} - set(df.columns)
+    if missing:
+        raise ValueError(
+            f"{path} is not a mutation matrix; missing columns {sorted(missing)}"
+        )
+    if evo_col not in df.columns:
+        raise ValueError(
+            f"evo_col '{evo_col}' not in {path}; have "
+            f"{[c for c in df.columns if c.startswith('prediction')]}"
+        )
+    df["evo"] = pd.to_numeric(df[evo_col], errors="coerce")
+    # The examples name this column EVmutation, and config.json's score_col
+    # follows the "{evo}_{stability}_model" convention the deconvolution
+    # builds from it. Aliasing here means a generated run and a shipped
+    # example agree on column names without special-casing either.
+    df["EVmutation"] = df["evo"]
+    df["target_pos"] = pd.to_numeric(df["pos"], errors="coerce").astype("Int64")
+    return df

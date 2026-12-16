@@ -85,6 +85,24 @@ class PipelineConfig:
     chunk_size: int = 10
     use_filter: bool = False
 
+    # deconvolution / routing
+    #
+    # The wild-type reference is 0 for both axes on a prediction-only run:
+    # EVcouplings mutation effects are log-odds against the wild-type
+    # sequence and a SPURS ddG is a difference from the wild-type structure.
+    # A DMS-backed run overrides these with values read off its own
+    # distributions (the examples use 0.45/0.45).
+    activity_wt: float = 0.0
+    abundance_wt: float = 0.0
+    evo_col: str = "prediction_epistatic"
+    score_col: str = "EVmutation_neg_spurs_model"
+    low_score_percentile: float = 1.0
+    functional_dist_cutoff: float = 3.5
+    #: Active-site residues given directly, in the coupling table's numbering.
+    #: When None the sources are derived from ligand contacts instead, which
+    #: needs a contacts table (see :mod:`dualde.contacts`).
+    source_positions: list[int] | None = None
+
     extra: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -94,6 +112,9 @@ class PipelineConfig:
         known = {
             "protein", "pdb_id", "chain", "uniprot_ac", "ligand_names",
             "dist_cutoff", "prob_threshold", "n_paths",
+            "activity_wt", "abundance_wt", "score_col",
+            "low_score_percentile", "functional_dist_cutoff",
+            "source_positions",
         }
         kwargs = {k: v for k, v in cfg.items() if k in known}
         extra = {k: v for k, v in cfg.items() if k not in known}
@@ -123,6 +144,24 @@ class PipelineConfig:
     @property
     def spurs_csv(self) -> Path:
         return self.run_dir / "scores" / f"{self.pdb_id or 'structure'}_spurs.csv"
+
+    @property
+    def merged_csv(self) -> Path:
+        return self.run_dir / "deconvolution" / "merged.csv"
+
+    @property
+    def paths_csv(self) -> Path:
+        return self.run_dir / "routing" / "paths.csv"
+
+    @property
+    def contacts_csv(self) -> Path:
+        """Optional ligand/protein contact table, if one has been built."""
+        return self.run_dir / "contacts" / "contacts.csv"
+
+    def mutation_matrix(self) -> Path | None:
+        """The mutate-stage single mutant matrix, once it exists."""
+        hits = sorted(self.evc_prefix.parent.glob("**/*_single_mutant_matrix.csv"))
+        return hits[0] if hits else None
 
     def couplings_csv(self) -> Path | None:
         """The compare-stage table, once it exists.
@@ -168,12 +207,12 @@ def run_pipeline(
         state["couplings"] = _stage_couplings(config, overwrite=overwrite, logger=logger)
     if "stability" in stages:
         state["stability"] = _stage_stability(config, overwrite=overwrite, logger=logger)
-    if "deconvolve" in stages or "route" in stages:
-        logger(
-            "[pipeline] deconvolve/route consume the score tables and the "
-            "coupling graph; drive them through dualde.deconvolution and "
-            "dualde.routing, which already take DataFrames"
+    if "deconvolve" in stages:
+        state["deconvolve"] = _stage_deconvolve(
+            config, overwrite=overwrite, logger=logger
         )
+    if "route" in stages:
+        state["route"] = _stage_route(config, overwrite=overwrite, logger=logger)
     return state
 
 
@@ -273,3 +312,143 @@ def _stage_stability(config: PipelineConfig, *, overwrite: bool, logger) -> dict
         logger=logger,
     )
     return {"status": "built", "path": config.spurs_csv, "n_mutants": scan.n_mutants}
+
+
+def _stage_deconvolve(config: PipelineConfig, *, overwrite: bool, logger) -> dict[str, Any]:
+    """Join the evolutionary and stability axes, then separate them.
+
+    The evolutionary score predicts total fitness and so has the stability
+    signal folded into it. The rank-difference KDE in
+    :mod:`dualde.deconvolution` is what pulls them apart, scoring each mutant
+    on how much more tolerated it is by stability than by evolution. Those
+    are the positions where function, not folding, is the constraint.
+    """
+    import pandas as pd
+
+    from dualde.contacts import attach_minimum_distance
+    from dualde.couplings import read_mutation_matrix
+    from dualde.deconvolution import deconvolve_evo_vs_stability, merge_evo_spurs
+
+    if config.merged_csv.is_file() and not overwrite:
+        logger(f"[pipeline] deconvolve: reusing {config.merged_csv}")
+        return {"status": "skipped", "path": config.merged_csv}
+
+    matrix = config.mutation_matrix()
+    if matrix is None:
+        raise FileNotFoundError(
+            "no single mutant matrix under "
+            f"{config.evc_prefix.parent}; run the couplings stage with "
+            "run_mutate=True (it is the mutate stage that writes it)"
+        )
+    if not config.spurs_csv.is_file():
+        raise FileNotFoundError(
+            f"no SPURS scan at {config.spurs_csv}; run the stability stage"
+        )
+
+    evo = read_mutation_matrix(matrix, evo_col=config.evo_col)
+    spurs = pd.read_csv(config.spurs_csv)
+    merged = merge_evo_spurs(evo, spurs)
+    logger(
+        f"[pipeline] deconvolve: {len(evo)} predicted x {len(spurs)} scanned "
+        f"-> {len(merged)} mutants in common"
+    )
+
+    # minimum_distance marks residues at the functional site. It comes from a
+    # structure, so it is only available when contacts have been computed;
+    # without it every position reads as non-functional, which is the honest
+    # answer rather than a guess.
+    if config.contacts_csv.is_file():
+        merged = attach_minimum_distance(merged, pd.read_csv(config.contacts_csv))
+        logger(f"[pipeline] deconvolve: distances from {config.contacts_csv}")
+    elif "minimum_distance" not in merged.columns:
+        merged["minimum_distance"] = float("nan")
+        logger(
+            "[pipeline] deconvolve: no contacts table, minimum_distance is NaN "
+            "(functional_site will be False everywhere; routing sources should "
+            "come from source_positions)"
+        )
+
+    scored = deconvolve_evo_vs_stability(
+        merged, evo_cols=("EVmutation",), stability_cols=("neg_spurs",)
+    )
+    if config.score_col not in scored.columns:
+        raise RuntimeError(
+            f"deconvolution did not produce score_col '{config.score_col}'; "
+            f"it produced {[c for c in scored.columns if c.endswith('_model')]}"
+        )
+
+    config.merged_csv.parent.mkdir(parents=True, exist_ok=True)
+    scored.to_csv(config.merged_csv, index=False)
+    logger(f"[pipeline] deconvolve: wrote {config.merged_csv} ({len(scored)} rows)")
+    return {
+        "status": "built",
+        "path": config.merged_csv,
+        "n_mutants": len(scored),
+        "score_col": config.score_col,
+    }
+
+
+def _stage_route(config: PipelineConfig, *, overwrite: bool, logger) -> dict[str, Any]:
+    """Find coupling paths from the active site to the deconvolved targets."""
+    import pandas as pd
+
+    from dualde.routing import run_information_transfer_pipeline
+
+    if config.paths_csv.is_file() and not overwrite:
+        logger(f"[pipeline] route: reusing {config.paths_csv}")
+        return {"status": "skipped", "path": config.paths_csv}
+
+    if not config.merged_csv.is_file():
+        raise FileNotFoundError(
+            f"no merged scores at {config.merged_csv}; run the deconvolve stage"
+        )
+    couplings = config.couplings_csv()
+    if couplings is None:
+        raise FileNotFoundError(
+            f"no CouplingScoresCompared_all.csv under {config.evc_prefix.parent}; "
+            "run the couplings stage"
+        )
+
+    functional_file = config.contacts_csv if config.contacts_csv.is_file() else None
+    if config.source_positions is None and functional_file is None:
+        raise ValueError(
+            "routing needs sources: either set source_positions to the "
+            "active-site residues, or build a contacts table so they can be "
+            "derived from ligand_names"
+        )
+
+    result = run_information_transfer_pipeline(
+        all_merged_df=pd.read_csv(config.merged_csv),
+        couplings_file=str(couplings),
+        functional_residues_file=str(functional_file) if functional_file else None,
+        active_site_ligands=config.ligand_names,
+        activity_wt=config.activity_wt,
+        abundance_wt=config.abundance_wt,
+        score_col=config.score_col,
+        low_score_percentile=config.low_score_percentile,
+        prob_threshold=config.prob_threshold,
+        n_paths=config.n_paths,
+        weighted=True,
+        dist_cutoff=config.dist_cutoff,
+        functional_dist_cutoff=config.functional_dist_cutoff,
+        seq_len=len(config.sequence),
+        verbose=False,
+        source_positions=config.source_positions,
+    )
+
+    paths_df = result["paths_df"]
+    config.paths_csv.parent.mkdir(parents=True, exist_ok=True)
+    paths_df.to_csv(config.paths_csv, index=False)
+    checks = result.get("endpoint_checks", {})
+    logger(
+        f"[pipeline] route: {len(paths_df)} paths from "
+        f"{checks.get('n_active_site_sources', '?')} sources to "
+        f"{checks.get('n_targets', '?')} targets -> {config.paths_csv}"
+    )
+    return {
+        "status": "built",
+        "path": config.paths_csv,
+        "n_paths": len(paths_df),
+        "sources": checks.get("active_site_positions"),
+        "targets": checks.get("target_positions"),
+    }

@@ -215,3 +215,244 @@ def test_sign_convention_rejects_wrong_columns():
 
     with pytest.raises(ValueError, match="subs"):
         sign_convention(pd.DataFrame({"spurs": [1.0]}))
+
+
+# --------------------------------------------------------------------
+# mutate stage -> evolutionary axis
+# --------------------------------------------------------------------
+
+def _mutation_matrix_csv(tmp_path):
+    """A miniature of what EVcouplings' mutate stage writes."""
+    rows = []
+    for pos, wt in ((10, "A"), (11, "C"), (12, "D")):
+        for subs in ("G", "P", "V"):
+            rows.append(
+                {
+                    "segment": "A_1",
+                    "mutant": f"{wt}{pos}{subs}",
+                    "pos": pos,
+                    "wt": wt,
+                    "subs": subs,
+                    "frequency": 0.1,
+                    "column_conservation": 0.5,
+                    "prediction_epistatic": -1.0 * len(rows),
+                    "prediction_independent": -0.5 * len(rows),
+                }
+            )
+    path = tmp_path / "x_single_mutant_matrix.csv"
+    pd.DataFrame(rows).to_csv(path, index=False)
+    return path
+
+
+def test_read_mutation_matrix_exposes_evo_and_evmutation(tmp_path):
+    from dualde.couplings import read_mutation_matrix
+
+    df = read_mutation_matrix(_mutation_matrix_csv(tmp_path))
+    assert len(df) == 9
+    # EVmutation is the alias the examples' score_col convention is built on
+    assert (df["evo"] == df["EVmutation"]).all()
+    assert (df["evo"] == df["prediction_epistatic"]).all()
+    assert df["target_pos"].tolist() == [10] * 3 + [11] * 3 + [12] * 3
+
+
+def test_read_mutation_matrix_can_select_independent_model(tmp_path):
+    from dualde.couplings import read_mutation_matrix
+
+    df = read_mutation_matrix(
+        _mutation_matrix_csv(tmp_path), evo_col="prediction_independent"
+    )
+    assert (df["evo"] == df["prediction_independent"]).all()
+
+
+def test_read_mutation_matrix_rejects_wrong_table(tmp_path):
+    from dualde.couplings import read_mutation_matrix
+
+    bad = tmp_path / "bad.csv"
+    pd.DataFrame({"a": [1]}).to_csv(bad, index=False)
+    with pytest.raises(ValueError, match="not a mutation matrix"):
+        read_mutation_matrix(bad)
+
+
+def test_read_mutation_matrix_rejects_unknown_evo_col(tmp_path):
+    from dualde.couplings import read_mutation_matrix
+
+    with pytest.raises(ValueError, match="evo_col"):
+        read_mutation_matrix(_mutation_matrix_csv(tmp_path), evo_col="nope")
+
+
+# --------------------------------------------------------------------
+# DMS-free merge
+# --------------------------------------------------------------------
+
+def test_merge_evo_spurs_flips_stability_sign(tmp_path):
+    from dualde.couplings import read_mutation_matrix
+    from dualde.deconvolution import merge_evo_spurs
+
+    evo = read_mutation_matrix(_mutation_matrix_csv(tmp_path))
+    spurs = pd.DataFrame(
+        {
+            "mutant": ["A10G", "A10P", "C11V"],
+            "spurs": [1.5, -2.0, 0.25],
+            "wt": ["A", "A", "C"],
+            "subs": ["G", "P", "V"],
+            "uniprot_position": [10, 10, 11],
+        }
+    )
+    merged = merge_evo_spurs(evo, spurs)
+
+    assert len(merged) == 3
+    # stabilizing > 0 on the SPURS side becomes the DMS abundance sign
+    assert merged.set_index("mutant").loc["A10G", "neg_spurs"] == -1.5
+    assert (merged["stability"] == merged["neg_spurs"]).all()
+    # the evolutionary score stands in for activity
+    assert (merged["activity"] == merged["EVmutation"]).all()
+    assert "target_pos" in merged.columns
+
+
+def test_merge_evo_spurs_rejects_disjoint_tables(tmp_path):
+    from dualde.couplings import read_mutation_matrix
+    from dualde.deconvolution import merge_evo_spurs
+
+    evo = read_mutation_matrix(_mutation_matrix_csv(tmp_path))
+    spurs = pd.DataFrame({"mutant": ["Z99Q"], "spurs": [0.1]})
+    with pytest.raises(ValueError, match="no mutants in common"):
+        merge_evo_spurs(evo, spurs)
+
+
+def test_merge_evo_spurs_requires_columns(tmp_path):
+    from dualde.deconvolution import merge_evo_spurs
+
+    with pytest.raises(ValueError, match="missing columns"):
+        merge_evo_spurs(pd.DataFrame({"mutant": ["A1G"]}), pd.DataFrame({"mutant": ["A1G"], "spurs": [0.0]}))
+
+
+# --------------------------------------------------------------------
+# active-site residues given directly
+# --------------------------------------------------------------------
+
+def _scores_for_endpoints():
+    return pd.DataFrame(
+        {
+            "mutant": [f"A{p}G" for p in range(1, 11)],
+            "target_pos": list(range(1, 11)),
+            "score": [float(p) for p in range(1, 11)],
+        }
+    )
+
+
+def test_select_endpoints_accepts_explicit_sources():
+    from dualde.routing import select_path_endpoints
+
+    sources, targets, checks = select_path_endpoints(
+        df_scores=_scores_for_endpoints(),
+        functional_residues_df=None,
+        active_site_ligands=None,
+        score_col="score",
+        low_score_percentile=20.0,
+        source_positions=[7, 3, 3],
+    )
+    assert sources == [3, 7]          # sorted and deduplicated
+    assert targets == [1, 2]          # bottom 20% of 10 rows
+    assert checks["sources_given_directly"] is True
+
+
+def test_select_endpoints_needs_sources_from_somewhere():
+    from dualde.routing import select_path_endpoints
+
+    with pytest.raises(ValueError, match="source_positions"):
+        select_path_endpoints(
+            df_scores=_scores_for_endpoints(),
+            functional_residues_df=None,
+            active_site_ligands=["ATP"],
+            score_col="score",
+        )
+
+
+def test_select_endpoints_rejects_empty_sources():
+    from dualde.routing import select_path_endpoints
+
+    with pytest.raises(ValueError, match="empty"):
+        select_path_endpoints(
+            df_scores=_scores_for_endpoints(),
+            functional_residues_df=None,
+            active_site_ligands=None,
+            score_col="score",
+            source_positions=[],
+        )
+
+
+def test_ligand_route_still_works():
+    """The explicit-sources path must not disturb the ligand derivation."""
+    from dualde.routing import select_path_endpoints
+
+    func = pd.DataFrame(
+        {
+            "target_pos": [4, 5, 9],
+            "residue_name": ["ATP", "ATP", "HOH"],
+            "contact_type": ["ligand", "ligand", "ligand"],
+        }
+    )
+    sources, _, checks = select_path_endpoints(
+        df_scores=_scores_for_endpoints(),
+        functional_residues_df=func,
+        active_site_ligands=["ATP"],
+        score_col="score",
+    )
+    assert sources == [4, 5]
+    assert checks["sources_given_directly"] is False
+    assert checks["ligands_present_in_file"] == ["ATP", "HOH"]
+
+
+# --------------------------------------------------------------------
+# CLI argument parsing
+# --------------------------------------------------------------------
+
+def test_parse_positions_handles_ranges_and_duplicates():
+    from dualde.__main__ import _parse_positions
+
+    assert _parse_positions("12,40-42,77,12") == [12, 40, 41, 42, 77]
+    assert _parse_positions("5") == [5]
+    assert _parse_positions(" 7 , 9 ") == [7, 9]
+    assert _parse_positions(None) is None
+
+
+def test_parse_positions_rejects_bad_input():
+    from dualde.__main__ import _parse_positions
+
+    with pytest.raises(ValueError, match="descending"):
+        _parse_positions("40-30")
+    with pytest.raises(ValueError):
+        _parse_positions("abc")
+
+
+def test_read_sequence_from_fasta(tmp_path):
+    from dualde.__main__ import _read_sequence
+
+    f = tmp_path / "q.fasta"
+    f.write_text(">NUDT15 some description\nMTAS\nQVPL\n>other\nWWWW\n")
+    assert _read_sequence(f) == "MTASQVPL"
+
+
+def test_read_sequence_from_bare_file(tmp_path):
+    from dualde.__main__ import _read_sequence
+
+    f = tmp_path / "q.txt"
+    f.write_text("mtas qvpl\n")
+    assert _read_sequence(f) == "MTASQVPL"
+
+
+def test_read_sequence_rejects_empty(tmp_path):
+    from dualde.__main__ import _read_sequence
+
+    f = tmp_path / "e.fasta"
+    f.write_text("")
+    with pytest.raises(ValueError, match="empty"):
+        _read_sequence(f)
+
+
+def test_cli_stages_subcommand_runs(capsys):
+    from dualde.__main__ import main
+
+    assert main(["stages"]) == 0
+    out = capsys.readouterr().out
+    assert "couplings" in out and "HEAVY" in out

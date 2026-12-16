@@ -128,3 +128,85 @@ def deconvolve_evo_vs_stability(
                 how="left",
             )
     return out
+
+
+def merge_evo_spurs(
+    evo: pd.DataFrame,
+    spurs: pd.DataFrame,
+    *,
+    evo_col: str = "evo",
+    spurs_col: str = "spurs",
+) -> pd.DataFrame:
+    """Join evolutionary and stability predictions without a DMS.
+
+    The DMS-based path (:func:`merge_evo_spurs_dms`) takes measured activity
+    and abundance. When there is no DMS, the two predictions stand in for
+    them, which works only because both are referenced to the wild type at
+    zero: EVcouplings' mutation effects are log-odds against the wild-type
+    sequence, and a SPURS ddG is a difference from the wild-type structure.
+    So the natural wild-type thresholds are ``activity_wt=0`` and
+    ``abundance_wt=0`` rather than values read off a DMS distribution.
+
+    What the output columns mean, and the substitution being made:
+
+    ``activity``
+        The evolutionary score. This is a prediction of total fitness, not
+        of catalytic activity -- it carries the stability signal inside it.
+        That is precisely what the deconvolution exists to separate, so this
+        column should be read as "fitness" everywhere downstream that the
+        DMS path would read "activity".
+    ``stability``
+        ``-spurs``, i.e. higher is more stable, matching the sign of a DMS
+        abundance score. :func:`dualde.scores.add_neg_spurs` makes the same
+        flip; see ``neg_spurs``, which is kept as well.
+
+    A position's ``minimum_distance`` is not set here -- it comes from the
+    structure via :func:`dualde.contacts.attach_minimum_distance`.
+
+    Parameters
+    ----------
+    evo
+        Mutation effect table, e.g. from
+        :func:`dualde.couplings.read_mutation_matrix`. Needs ``mutant`` and
+        ``evo_col``.
+    spurs
+        SPURS scan in long form, e.g. from
+        :func:`dualde.stability.scan_to_long`. Needs ``mutant`` and
+        ``spurs_col``.
+    evo_col, spurs_col
+        Column names to read from each table.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Inner join on ``mutant``, with ``activity``, ``stability``,
+        ``neg_spurs`` and ``target_pos``.
+    """
+    for name, df, col in (("evo", evo, evo_col), ("spurs", spurs, spurs_col)):
+        missing = {"mutant", col} - set(df.columns)
+        if missing:
+            raise ValueError(f"{name} table missing columns {sorted(missing)}")
+
+    evo_df = evo.copy()
+    evo_df["activity"] = pd.to_numeric(evo_df[evo_col], errors="coerce")
+
+    spurs_keep = [
+        c
+        for c in ("mutant", spurs_col, "uniprot_position", "pdb_position", "wt", "subs")
+        if c in spurs.columns
+    ]
+    merged = evo_df.merge(
+        spurs[spurs_keep], on="mutant", how="inner", suffixes=("", "_spurs")
+    )
+    if merged.empty:
+        raise ValueError(
+            "no mutants in common between the evolutionary and SPURS tables; "
+            "check that both are numbered in the same (UniProt) frame"
+        )
+
+    merged["neg_spurs"] = -pd.to_numeric(merged[spurs_col], errors="coerce")
+    merged["stability"] = merged["neg_spurs"]
+
+    if "target_pos" not in merged.columns:
+        merged = add_target_pos(merged)
+    return merged

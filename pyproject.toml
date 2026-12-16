@@ -47,6 +47,9 @@ Homepage = "https://github.com/sgb67/dualde"
 Source = "https://github.com/sgb67/dualde"
 Issues = "https://github.com/sgb67/dualde/issues"
 
+[project.scripts]
+dualde = "dualde.__main__:main"
+
 [project.optional-dependencies]
 spurs = [
   "torch",
