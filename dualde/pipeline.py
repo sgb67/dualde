@@ -440,15 +440,21 @@ def _stage_route(config: PipelineConfig, *, overwrite: bool, logger) -> dict[str
     config.paths_csv.parent.mkdir(parents=True, exist_ok=True)
     paths_df.to_csv(config.paths_csv, index=False)
     checks = result.get("endpoint_checks", {})
+    # Report sources that produced a path separately from sources requested:
+    # a position can be in the graph and still have nothing above the
+    # probability threshold, and conflating the two hides that.
+    used = sorted({int(s) for s in paths_df["source"]}) if len(paths_df) else []
     logger(
-        f"[pipeline] route: {len(paths_df)} paths from "
-        f"{checks.get('n_active_site_sources', '?')} sources to "
+        f"[pipeline] route: {len(paths_df)} paths; "
+        f"{len(used)} of {checks.get('n_active_site_sources', '?')} sources "
+        f"reached {paths_df['target'].nunique() if len(paths_df) else 0} of "
         f"{checks.get('n_targets', '?')} targets -> {config.paths_csv}"
     )
     return {
         "status": "built",
         "path": config.paths_csv,
         "n_paths": len(paths_df),
-        "sources": checks.get("active_site_positions"),
+        "sources_requested": checks.get("active_site_positions"),
+        "sources_with_paths": used,
         "targets": checks.get("target_positions"),
     }

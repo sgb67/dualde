@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from itertools import islice, product
 
 import networkx as nx
@@ -465,6 +466,26 @@ def run_information_transfer_pipeline(
         )
     if len(targets) == 0:
         raise ValueError("No target positions. Check score_col / percentile.")
+
+    # A position the coupling graph never mentions can never be routed from.
+    # Silently dropping it hides the most likely mistake with explicitly
+    # supplied sources -- numbering them against the PDB, or against the full
+    # sequence, when the graph is in the alignment's own frame and covers
+    # only the columns that survived the coverage filter.
+    in_graph = {int(x) for x in coup_raw["i"]} | {int(x) for x in coup_raw["j"]}
+    absent = [p for p in sources if p not in in_graph]
+    if absent:
+        lo, hi = (min(in_graph), max(in_graph)) if in_graph else (0, 0)
+        message = (
+            f"{len(absent)} of {len(sources)} source positions are absent from "
+            f"the coupling graph and cannot be routed from: {absent}. "
+            f"The graph covers {lo}-{hi}. If none of your sources appear, the "
+            f"numbering probably does not match (the graph uses the "
+            f"alignment's frame, not PDB residue numbers)."
+        )
+        if len(absent) == len(sources):
+            raise ValueError(message)
+        warnings.warn(message, stacklevel=2)
 
     paths_df, pairs_df, summary, coupling_G = find_coupling_paths(
         coupling_grid=coupling_grid,

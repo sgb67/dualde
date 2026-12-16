@@ -456,3 +456,73 @@ def test_cli_stages_subcommand_runs(capsys):
     assert main(["stages"]) == 0
     out = capsys.readouterr().out
     assert "couplings" in out and "HEAVY" in out
+
+
+# --------------------------------------------------------------------
+# sources that the coupling graph does not contain
+# --------------------------------------------------------------------
+
+def _tiny_couplings_csv(tmp_path):
+    """A 4-residue graph spanning positions 10-13."""
+    rows = []
+    for i, j in ((10, 11), (11, 12), (12, 13), (10, 13)):
+        rows.append({"i": i, "j": j, "probability": 0.95, "dist": 4.0, "cn": 1.0})
+    path = tmp_path / "c.csv"
+    pd.DataFrame(rows).to_csv(path, index=False)
+    return path
+
+
+def _tiny_scores():
+    return pd.DataFrame(
+        {
+            "mutant": [f"A{p}G" for p in (10, 11, 12, 13)],
+            "target_pos": [10, 11, 12, 13],
+            "activity": [0.1, 0.2, 0.3, 0.4],
+            "stability": [0.9, 0.9, 0.9, 0.9],
+            "minimum_distance": [1.0, 9.0, 9.0, 9.0],
+            "score": [0.4, 0.3, 0.2, 0.1],
+        }
+    )
+
+
+def test_route_warns_about_sources_outside_the_graph(tmp_path):
+    from dualde.routing import run_information_transfer_pipeline
+
+    with pytest.warns(UserWarning, match="absent from the coupling graph"):
+        out = run_information_transfer_pipeline(
+            all_merged_df=_tiny_scores(),
+            couplings_file=str(_tiny_couplings_csv(tmp_path)),
+            functional_residues_file=None,
+            active_site_ligands=None,
+            activity_wt=0.5,
+            abundance_wt=0.5,
+            score_col="score",
+            low_score_percentile=50.0,
+            prob_threshold=0.7,
+            n_paths=2,
+            seq_len=13,
+            verbose=False,
+            source_positions=[10, 999],
+        )
+    assert len(out["paths_df"]) > 0
+
+
+def test_route_raises_when_no_source_is_in_the_graph(tmp_path):
+    from dualde.routing import run_information_transfer_pipeline
+
+    with pytest.raises(ValueError, match="numbering probably does not match"):
+        run_information_transfer_pipeline(
+            all_merged_df=_tiny_scores(),
+            couplings_file=str(_tiny_couplings_csv(tmp_path)),
+            functional_residues_file=None,
+            active_site_ligands=None,
+            activity_wt=0.5,
+            abundance_wt=0.5,
+            score_col="score",
+            low_score_percentile=50.0,
+            prob_threshold=0.7,
+            n_paths=2,
+            seq_len=13,
+            verbose=False,
+            source_positions=[900, 999],
+        )

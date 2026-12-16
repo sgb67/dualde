@@ -318,6 +318,13 @@ def build_config(
     # prediction_epistatic and prediction_independent, with wild type at 0 --
     # the same reference point SPURS uses, which is what lets the two be
     # compared without a DMS to calibrate against.
+    # Note for anyone calling the mutate protocol directly rather than
+    # through run_couplings(): evcouplings/mutate/protocol.py reaches for
+    # evcouplings.visualize.mutations behind a bare `import evcouplings`,
+    # which raises AttributeError unless something has already imported a
+    # visualize submodule. Going through evcouplings.utils.pipeline.execute
+    # (as run_couplings does) is always safe, because that module imports
+    # every stage protocol up front -- true even for stages=["mutate"].
     if run_mutate:
         config["mutate"].update(protocol="standard", mutation_dataset_file=None)
 
