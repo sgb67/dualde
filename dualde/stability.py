@@ -17,13 +17,22 @@ that wrapper rather than re-deriving anything. :mod:`dualde.mapping` holds
 dualde's own copy of the same machinery; the two must not disagree about a
 residue, which is why nothing here recomputes a mapping.
 
-SIGN CONVENTION. evedesign's wrapper defaults to ``negate_ddg=True``, so the
-values it returns are -ddG and stabilizing substitutions score above zero.
-:func:`dualde.deconvolution.merge_evo_spurs_dms` then derives its own
-``neg_spurs`` column by flipping the sign again. Whether the shipped example
-tables are in the negated convention is settled by reproducing the NUDT15
-example, not by assumption -- ``negate_ddg`` is exposed here so the
-convention can be matched rather than guessed.
+SIGN CONVENTION, measured rather than assumed. The ``spurs`` column in the
+shipped tables is raw ddG: **destabilizing is positive**. Two independent
+checks on examples/NUDT15_HUMAN agree -- X->P is the most positive
+substitution (+1.70 mean, with X->G second), and ``spurs`` correlates with
+the experimental stability DMS at rho = -0.64.
+
+The quantity the deconvolution actually consumes is ``neg_spurs``, which
+:func:`dualde.deconvolution.merge_evo_spurs_dms` derives as ``-spurs``, and
+which is therefore **stabilizing-positive** (rho = +0.64 against the same
+experimental data). That is the convention to reason in.
+
+So this module emits raw ddG to match the shipped tables, i.e.
+``negate_ddg=False`` -- note this is the opposite of evedesign's own default.
+Getting it backwards would not raise anything; it would silently invert the
+stability axis of the deconvolution. :func:`sign_convention` exists so the
+question can be answered from a table instead of trusted.
 """
 
 from __future__ import annotations
@@ -39,6 +48,7 @@ __all__ = [
     "StabilityScan",
     "scan_to_long",
     "run_spurs_scan",
+    "sign_convention",
     "spurs_available",
 ]
 
@@ -133,6 +143,48 @@ def scan_to_long(scan_df: "pd.DataFrame") -> "pd.DataFrame":
     )
 
 
+def sign_convention(
+    scores: "pd.DataFrame",
+    score_col: str = SCORE_COLUMN,
+) -> tuple[str, float]:
+    """Report which sign convention a stability table is in, from its content.
+
+    Substitutions to proline and glycine are destabilizing far more often
+    than not -- proline breaks backbone hydrogen bonding and restricts phi,
+    glycine adds backbone entropy. So the mean score of ``X->P`` and ``X->G``
+    relative to all other substitutions tells us which way the axis points,
+    without needing experimental data or trusting a flag.
+
+    Returns ``(convention, margin)`` where convention is
+    ``"destabilizing_positive"`` (raw ddG, what the shipped tables use),
+    ``"stabilizing_positive"`` (negated), or ``"unclear"`` when the margin is
+    too small to call -- which usually means the table is not a stability
+    scan at all.
+
+    >>> convention, _ = sign_convention(pd.read_csv("scores/5lpg_spurs.csv"))
+    >>> convention
+    'destabilizing_positive'
+    """
+    if score_col not in scores.columns or "subs" not in scores.columns:
+        raise ValueError(
+            f"need {score_col!r} and 'subs' columns; got {list(scores.columns)}"
+        )
+    breakers = scores["subs"].isin(["P", "G"])
+    if not breakers.any() or breakers.all():
+        return "unclear", 0.0
+
+    margin = float(
+        scores.loc[breakers, score_col].mean()
+        - scores.loc[~breakers, score_col].mean()
+    )
+    spread = float(scores[score_col].std())
+    if spread == 0 or abs(margin) < 0.1 * spread:
+        return "unclear", margin
+    return (
+        "destabilizing_positive" if margin > 0 else "stabilizing_positive"
+    ), margin
+
+
 def run_spurs_scan(
     *,
     sequence: str,
@@ -145,7 +197,7 @@ def run_spurs_scan(
     json_mapping_path: str | Path | None = None,
     pdb_path: str | Path | None = None,
     cache_dir: str | Path | None = None,
-    negate_ddg: bool = True,
+    negate_ddg: bool = False,
     device: str = "cpu",
     logger: Callable[[str], None] = print,
 ) -> StabilityScan:
@@ -164,6 +216,10 @@ def run_spurs_scan(
         How UniProt positions are placed onto the structure.
         ``json_mapping_path`` wins if both are given. Leaving both unset
         falls back to the wrapper's own default SIFTS table.
+    negate_ddg
+        ``False`` (default) emits raw ddG, destabilizing-positive, matching
+        the shipped score tables. This deliberately differs from evedesign's
+        own default -- see the module docstring on the sign convention.
 
     Notes
     -----

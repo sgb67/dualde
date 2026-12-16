@@ -152,3 +152,66 @@ def test_pipeline_rejects_unknown_stage(tmp_path: Path):
 
 def test_stage_costs_cover_every_stage():
     assert set(stage_costs()) == set(STAGES)
+
+
+# --- sign convention -------------------------------------------------
+# The shipped spurs tables are raw ddG (destabilizing positive). Emitting
+# the opposite sign raises nothing and silently inverts the stability axis
+# of the deconvolution, so it is checked rather than trusted.
+
+def _fake_scan(destabilizing_positive: bool) -> pd.DataFrame:
+    rows = []
+    for pos, wt in enumerate("MKVLAA", start=1):
+        for subs in SPURS_ALPHABET:
+            if subs == wt:
+                continue
+            # P/G destabilizing, everything else mildly neutral
+            ddg = 2.0 if subs in "PG" else 0.1
+            rows.append(
+                {
+                    "mutant": f"{wt}{pos}{subs}",
+                    "spurs": ddg if destabilizing_positive else -ddg,
+                    "wt": wt,
+                    "subs": subs,
+                    "uniprot_position": pos,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def test_sign_convention_detects_raw_ddg():
+    from dualde.stability import sign_convention
+
+    convention, margin = sign_convention(_fake_scan(True))
+    assert convention == "destabilizing_positive"
+    assert margin > 0
+
+
+def test_sign_convention_detects_negated():
+    from dualde.stability import sign_convention
+
+    convention, margin = sign_convention(_fake_scan(False))
+    assert convention == "stabilizing_positive"
+    assert margin < 0
+
+
+def test_sign_convention_on_shipped_table():
+    from dualde.stability import sign_convention
+
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "examples" / "NUDT15_HUMAN" / "scores" / "5lpg_spurs.csv"
+    )
+    if not path.is_file():
+        pytest.skip("NUDT15 example not present")
+    convention, _ = sign_convention(pd.read_csv(path))
+    # neg_spurs = -spurs is what the deconvolution consumes, so this must
+    # stay raw ddG or the stability axis inverts
+    assert convention == "destabilizing_positive"
+
+
+def test_sign_convention_rejects_wrong_columns():
+    from dualde.stability import sign_convention
+
+    with pytest.raises(ValueError, match="subs"):
+        sign_convention(pd.DataFrame({"spurs": [1.0]}))
