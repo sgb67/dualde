@@ -30,6 +30,10 @@ PROJECT = Path("/lustre/scratch125/gengen/projects_v2/sgb_enzyme_design")
 DEFAULT_SIFTS_CSV = PROJECT / "sifts_2025-08-06.csv"
 DEFAULT_SIFTS_FASTA = PROJECT / "sifts_2025-08-06.fasta"
 DEFAULT_PLMC = Path("/software/conda/users/sb79/evcouplings_2/bin/plmc")
+# HMMER + hh-suite come from the fold-bioinf softpack module. Resolved to
+# absolute paths rather than bare names so the run does not depend on which
+# modules happen to be loaded.
+SOFTPACK_BIN = Path("/software/hgi/softpack/installs/users/sb79/fold-bioinf/1-scripts")
 
 
 def main() -> int:
@@ -45,6 +49,7 @@ def main() -> int:
     ap.add_argument("--sifts-csv", type=Path, default=DEFAULT_SIFTS_CSV)
     ap.add_argument("--sifts-fasta", type=Path, default=DEFAULT_SIFTS_FASTA)
     ap.add_argument("--plmc", type=Path, default=DEFAULT_PLMC)
+    ap.add_argument("--softpack-bin", type=Path, default=SOFTPACK_BIN)
     ap.add_argument("--cpu", type=int, default=4)
     ap.add_argument(
         "--seqid-filter",
@@ -55,6 +60,25 @@ def main() -> int:
     args = ap.parse_args()
 
     log = lambda m: print(m, flush=True)  # noqa: E731
+
+    # EVcouplings validates the whole tools block before running anything,
+    # but only reports the first missing key. Check them all here so a bad
+    # environment fails in seconds with the full list.
+    tools = {
+        "plmc": args.plmc,
+        "jackhmmer": args.softpack_bin / "jackhmmer",
+        "hmmbuild": args.softpack_bin / "hmmbuild",
+        "hmmsearch": args.softpack_bin / "hmmsearch",
+        "hhfilter": args.softpack_bin / "hhfilter",
+    }
+    missing = {k: str(v) for k, v in tools.items() if not Path(v).is_file()}
+    if missing:
+        raise SystemExit(f"[stage-c] tool binaries not found: {missing}")
+    for name, path in tools.items():
+        log(f"[stage-c] {name}: {path}")
+    for label, path in (("sifts csv", args.sifts_csv), ("sifts fasta", args.sifts_fasta)):
+        if not Path(path).is_file():
+            raise SystemExit(f"[stage-c] {label} not found: {path}")
 
     a3m = args.run_dir / "msa" / f"{args.name}.a3m"
     if not a3m.is_file():
@@ -73,7 +97,11 @@ def main() -> int:
         sequence_file=args.fasta,
         sifts_mapping_table=args.sifts_csv,
         sifts_sequence_db=args.sifts_fasta,
-        plmc_binary=args.plmc,
+        plmc_binary=tools["plmc"],
+        jackhmmer_binary=tools["jackhmmer"],
+        hmmbuild_binary=tools["hmmbuild"],
+        hmmsearch_binary=tools["hmmsearch"],
+        hhfilter_binary=tools["hhfilter"],
         first_index=1,
         seqid_filter=args.seqid_filter,
         cpu=args.cpu,

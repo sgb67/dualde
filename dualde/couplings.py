@@ -45,6 +45,7 @@ __all__ = [
     "A3MStats",
     "a3m_to_focus_alignment",
     "build_config",
+    "find_sample_config",
     "iter_a3m",
     "run_couplings",
 ]
@@ -184,6 +185,36 @@ def a3m_to_focus_alignment(
     return stats
 
 
+def find_sample_config(explicit: str | Path | None = None) -> Path:
+    """Locate EVcouplings' shipped monomer config, used as the template.
+
+    EVcouplings' three stages between them require ~98 config keys, many of
+    which are irrelevant to this pipeline but still validated up front.
+    Enumerating them by hand does not converge and silently rots whenever
+    upstream adds one, so the shipped sample config is the base and only the
+    keys that matter here are overridden.
+    """
+    if explicit is not None:
+        path = Path(explicit)
+        if not path.is_file():
+            raise FileNotFoundError(f"sample config not found: {path}")
+        return path
+
+    import evcouplings
+
+    pkg = Path(evcouplings.__file__).resolve().parent
+    for candidate in (
+        pkg.parent / "config" / "sample_config_monomer.txt",
+        pkg / "config" / "sample_config_monomer.txt",
+    ):
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        "could not find sample_config_monomer.txt next to the evcouplings "
+        f"package at {pkg}. Pass sample_config= explicitly."
+    )
+
+
 def build_config(
     *,
     prefix: str | Path,
@@ -196,116 +227,107 @@ def build_config(
     jackhmmer_binary: str | Path = "jackhmmer",
     hmmbuild_binary: str | Path = "hmmbuild",
     hmmsearch_binary: str | Path = "hmmsearch",
+    hhfilter_binary: str | Path = "hhfilter",
+    sample_config: str | Path | None = None,
     first_index: int = 1,
     theta: float = 0.8,
-    lambda_h: float = 1e-2,
-    lambda_J_times_Lq: float = 16.0,
-    scale_lambda_J: bool = True,
-    seqid_filter: float | None = 95.0,
+    seqid_filter: float | None = None,
     minimum_sequence_coverage: int = 50,
     minimum_column_coverage: int = 70,
     max_num_structures: int = 10,
     max_num_hits: int = 25,
     distance_cutoff: float = 5.0,
+    scoring_model: str = "skewnormal",
     cpu: int = 2,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build an EVcouplings config for align(existing) -> couplings -> compare.
 
-    The filter defaults matter more than they look. ``seqid_filter=95``
-    removes near-duplicate sequences, and the coverage thresholds drop
-    fragments and poorly covered columns; together they are what makes a
-    10^6-sequence ColabFold alignment tractable for plmc. Pass
-    ``seqid_filter=None`` to keep everything, and expect the fit to become
-    very expensive.
+    Starts from EVcouplings' own sample monomer config so every key its
+    stages validate is present, then overrides the ones this pipeline cares
+    about. See :func:`find_sample_config` for why.
 
-    ``lambda_J_times_Lq`` follows the EVcouplings convention of scaling the
-    coupling regularisation by (L-1)(q-1); leave ``scale_lambda_J`` True
-    unless you know you want a raw lambda.
+    ``scoring_model`` defaults to ``"skewnormal"`` rather than the sample
+    config's ``"logistic_regression"``; see the comment at the override for
+    why the latter breaks on current scikit-learn.
+
+    The filter defaults matter more than they look on a ColabFold alignment.
+    ``seqid_filter`` removes near-duplicates and the coverage thresholds drop
+    fragments and poorly covered columns; on a nofilter alignment of ~10^6
+    sequences they are what keeps plmc tractable, since its cost scales with
+    (sequences) x (length)^2.
+
+    All five tool binaries must be resolvable. Prefer absolute paths: bare
+    names depend on whatever module happens to be loaded in the running
+    shell, which is a difference between a login session and a batch job.
     """
-    prefix = str(prefix)
-    config: dict[str, Any] = {
-        "pipeline": "protein_monomer",
-        "stages": ["align", "couplings", "compare"],
-        "global": {
-            "prefix": prefix,
-            "sequence_id": sequence_id,
-            "sequence_file": str(sequence_file),
-            "region": None,
-            "theta": theta,
-            "cpu": cpu,
-        },
-    }
+    from evcouplings.utils.config import read_config_file
 
-    config["align"] = {
-        "protocol": "existing",
-        "input_alignment": str(alignment_file),
-        "first_index": first_index,
-        "extract_annotation": False,
-        "compute_num_effective_seqs": True,
-        "seqid_filter": seqid_filter,
-        "minimum_sequence_coverage": minimum_sequence_coverage,
-        "minimum_column_coverage": minimum_column_coverage,
-    }
+    config: dict[str, Any] = read_config_file(str(find_sample_config(sample_config)))
 
-    config["couplings"] = {
-        "protocol": "standard",
-        "iterations": 100,
-        "lambda_h": lambda_h,
-        "lambda_J": lambda_J_times_Lq,
-        "lambda_J_times_Lq": scale_lambda_J,
-        "lambda_group": None,
-        "scale_clusters": None,
-        "alphabet": None,
-        "ignore_gaps": False,
-        "reuse_ecs": True,
-        "min_sequence_distance": 6,
-    }
+    config["pipeline"] = "protein_monomer"
+    config["stages"] = ["align", "couplings", "compare"]
 
-    config["compare"] = {
-        "protocol": "standard",
-        "by_alignment": True,
-        "pdb_ids": None,
-        "compare_multimer": True,
-        "max_num_structures": max_num_structures,
-        "max_num_hits": max_num_hits,
-        "alignment_min_overlap": 20,
-        "use_bitscores": True,
-        "domain_threshold": 0.1,
-        "sequence_threshold": 0.1,
-        "atom_filter": None,
-        "distance_cutoff": distance_cutoff,
-        "min_sequence_distance": 6,
-        "plot_probability_cutoffs": [0.90, 0.99],
-        "plot_lowest_count": 0.05,
-        "plot_highest_count": 1.0,
-        "plot_increase": 0.05,
-        "boundaries": "union",
-        "draw_secondary_structure": True,
-        "scale_sizes": True,
-    }
+    config["global"].update(
+        prefix=str(prefix),
+        sequence_id=sequence_id,
+        sequence_file=str(sequence_file),
+        region=None,
+        theta=theta,
+        cpu=cpu,
+    )
 
-    config["databases"] = {
-        "sifts_mapping_table": str(sifts_mapping_table),
-        "sifts_sequence_db": str(sifts_sequence_db),
-        "pdb_mmtf_dir": None,
-        "sequence_download_url": "http://rest.uniprot.org/uniprot/{}.fasta",
-    }
+    config["align"].update(
+        protocol="existing",
+        input_alignment=str(alignment_file),
+        first_index=first_index,
+        extract_annotation=False,
+        seqid_filter=seqid_filter,
+        minimum_sequence_coverage=minimum_sequence_coverage,
+        minimum_column_coverage=minimum_column_coverage,
+    )
 
-    config["tools"] = {
-        "plmc": str(plmc_binary),
-        "jackhmmer": str(jackhmmer_binary),
-        "hmmbuild": str(hmmbuild_binary),
-        "hmmsearch": str(hmmsearch_binary),
-    }
+    # scoring_model produces the `probability` column that dualde.routing
+    # thresholds on. "skewnormal" is EVcouplings' own default fallback and a
+    # pure mixture model. The sample config asks for "logistic_regression",
+    # whose saved parameters (scoring_models/logistic_regression_all.yml)
+    # include multi_class, removed from sklearn's LogisticRegression in 1.7 --
+    # so it raises TypeError against a current sklearn.
+    config["couplings"].update(
+        protocol="standard", reuse_ecs=True, scoring_model=scoring_model
+    )
 
-    config["management"] = {"job_name": Path(prefix).name}
+    config["compare"].update(
+        protocol="standard",
+        by_alignment=True,
+        pdb_ids=None,
+        max_num_structures=max_num_structures,
+        max_num_hits=max_num_hits,
+        distance_cutoff=distance_cutoff,
+        # no local PDB mirror: structures are fetched from RCSB on demand
+        pdb_mmtf_dir=None,
+    )
+
+    config["databases"].update(
+        sifts_mapping_table=str(sifts_mapping_table),
+        sifts_sequence_db=str(sifts_sequence_db),
+        pdb_mmtf_dir=None,
+    )
+
+    config["tools"].update(
+        plmc=str(plmc_binary),
+        jackhmmer=str(jackhmmer_binary),
+        hmmbuild=str(hmmbuild_binary),
+        hmmsearch=str(hmmsearch_binary),
+        hhfilter=str(hhfilter_binary),
+    )
+
+    config.setdefault("management", {})["job_name"] = Path(str(prefix)).name
 
     if extra:
         for section, values in extra.items():
-            config.setdefault(section, {})
             if isinstance(values, dict):
-                config[section].update(values)
+                config.setdefault(section, {}).update(values)
             else:
                 config[section] = values
 
