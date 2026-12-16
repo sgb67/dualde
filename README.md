@@ -16,6 +16,7 @@ does not require a GPU or model weights.
 
 | Notebook | Role |
 |----------|------|
+| `00_pipeline.ipynb` | **Start here.** The whole pipeline end to end, sequence to paths, with each step explained |
 | `01_structures.ipynb` | Mapping, identity filter, contacts, RMSD |
 | `02_deconvolution.ipynb` | ESM-2, EVmutation, SPURS, DMS, rank-difference KDE |
 | `03_routing.ipynb` | b0.5 coupling paths and contact / RSA null tests |
