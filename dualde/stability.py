@@ -1,0 +1,231 @@
+"""Stability scan with SPURS.
+
+The deconvolution in :mod:`dualde.deconvolution` separates evolutionary
+constraint from stability, which needs a stability prediction per
+substitution that is *independent* of the evolutionary signal. SPURS supplies
+it: a structure-conditioned predictor scored against a PDB chain, so it knows
+nothing about the alignment the Potts model was fitted to.
+
+NUMBERING IS THE WHOLE DIFFICULTY. SPURS scores against a structure, while
+everything else in dualde is indexed by UniProt position. Three numbering
+systems have to line up: UniProt position (what the coupling graph and
+routing use), SEQRES index (position in the chain's declared sequence), and
+PDB residue number (what the ATOM records actually say, which can start
+anywhere and skip). The mapping comes from SIFTS, and evedesign's SPURS
+wrapper already implements it -- so this module passes explicit paths into
+that wrapper rather than re-deriving anything. :mod:`dualde.mapping` holds
+dualde's own copy of the same machinery; the two must not disagree about a
+residue, which is why nothing here recomputes a mapping.
+
+SIGN CONVENTION. evedesign's wrapper defaults to ``negate_ddg=True``, so the
+values it returns are -ddG and stabilizing substitutions score above zero.
+:func:`dualde.deconvolution.merge_evo_spurs_dms` then derives its own
+``neg_spurs`` column by flipping the sign again. Whether the shipped example
+tables are in the negated convention is settled by reproducing the NUDT15
+example, not by assumption -- ``negate_ddg`` is exposed here so the
+convention can be matched rather than guessed.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Sequence
+
+if TYPE_CHECKING:  # pragma: no cover
+    import pandas as pd
+
+__all__ = [
+    "StabilityScan",
+    "scan_to_long",
+    "run_spurs_scan",
+    "spurs_available",
+]
+
+#: Column the rest of dualde reads a stability score from; matches the
+#: shipped examples/<protein>/scores/*_spurs.csv.
+SCORE_COLUMN = "spurs"
+
+#: The 20 residues SPURS scores. Anything outside this is not a substitution
+#: the model can speak to.
+SPURS_ALPHABET = "ACDEFGHIKLMNPQRSTVWY"
+
+
+@dataclass
+class StabilityScan:
+    """Result of a SPURS scan over one chain."""
+
+    scores: "pd.DataFrame"
+    pdb_id: str
+    chain: str
+    n_positions: int
+    n_mutants: int
+    negate_ddg: bool
+    out_csv: Path | None = None
+
+    def to_csv(self, path: str | Path) -> Path:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.scores.to_csv(path, index=False)
+        self.out_csv = path
+        return path
+
+
+def spurs_available() -> tuple[bool, str]:
+    """Whether the SPURS model can be constructed here.
+
+    Returns ``(ok, reason)`` rather than raising, so a caller can degrade
+    gracefully: the alignment, couplings and routing stages are all useful
+    without a stability scan -- only the deconvolution needs one.
+    """
+    try:
+        from evedesign.models.spurs import IMPORT_AVAILABLE
+    except ImportError as exc:
+        return False, f"evedesign.models.spurs not importable: {exc}"
+    if not IMPORT_AVAILABLE:
+        return False, (
+            "the SPURS package is not installed. Install the local repo with "
+            "`pip install -e ./SPURS --no-deps`; note the PyPI package named "
+            "'spurs' is unrelated and must not be used."
+        )
+    return True, "ok"
+
+
+def scan_to_long(scan_df: "pd.DataFrame") -> "pd.DataFrame":
+    """Reshape evedesign's wide scan into dualde's per-substitution table.
+
+    ``single_mutation_scan`` returns a frame indexed by ``(entity, pos, ref)``
+    with one column per amino acid. dualde's merge expects one row per
+    substitution with ``mutant``/``spurs``/``wt``/``subs``/``uniprot_position``,
+    so this melts the matrix and drops the synonymous diagonal, where the
+    wild-type residue scores a structural zero that would otherwise look like
+    a real neutral prediction.
+    """
+    import pandas as pd
+
+    frame = scan_df.copy()
+    if not isinstance(frame.index, pd.MultiIndex) or frame.index.nlevels != 3:
+        raise ValueError(
+            "expected a (entity, pos, ref) MultiIndex from "
+            f"single_mutation_scan, got {frame.index!r}"
+        )
+    frame.index = frame.index.set_names(["entity", "pos", "ref"])
+    keep = [c for c in frame.columns if c in set(SPURS_ALPHABET)]
+    long = (
+        frame[keep]
+        .stack(future_stack=True)
+        .rename(SCORE_COLUMN)
+        .reset_index()
+        .rename(columns={"level_3": "subs", "ref": "wt", "pos": "uniprot_position"})
+    )
+    if "subs" not in long.columns:
+        long = long.rename(columns={long.columns[3]: "subs"})
+
+    long = long[long["wt"] != long["subs"]].copy()
+    long["mutant"] = (
+        long["wt"].astype(str)
+        + long["uniprot_position"].astype(int).astype(str)
+        + long["subs"].astype(str)
+    )
+    long = long.dropna(subset=[SCORE_COLUMN])
+    return long[["mutant", SCORE_COLUMN, "wt", "subs", "uniprot_position"]].reset_index(
+        drop=True
+    )
+
+
+def run_spurs_scan(
+    *,
+    sequence: str,
+    pdb_id: str,
+    chain: str = "A",
+    uniprot_id: str | None = None,
+    out_csv: str | Path | None = None,
+    positions: Sequence[int] | None = None,
+    sifts_table: str | Path | None = None,
+    json_mapping_path: str | Path | None = None,
+    pdb_path: str | Path | None = None,
+    cache_dir: str | Path | None = None,
+    negate_ddg: bool = True,
+    device: str = "cpu",
+    logger: Callable[[str], None] = print,
+) -> StabilityScan:
+    """Score every single substitution against a structure.
+
+    Parameters
+    ----------
+    sequence
+        The UniProt sequence the rest of the pipeline is indexed by. The
+        returned table is in that numbering.
+    positions
+        1-based positions to scan. ``None`` scans every position that maps
+        onto the structure, which is the usual case and what keeps the
+        deconvolution comparable across the protein.
+    sifts_table, json_mapping_path
+        How UniProt positions are placed onto the structure.
+        ``json_mapping_path`` wins if both are given. Leaving both unset
+        falls back to the wrapper's own default SIFTS table.
+
+    Notes
+    -----
+    Loads a torch model. After plmc this is the most expensive step in the
+    pipeline: a few hundred positions x 19 substitutions belongs on a compute
+    node, not a login session.
+    """
+    ok, reason = spurs_available()
+    if not ok:
+        raise ImportError(reason)
+
+    from evedesign.models.spurs import SPURS
+    from evedesign.system import Protein, System
+
+    kwargs: dict[str, Any] = {
+        "pdb_id": pdb_id,
+        "chain": chain,
+        "negate_ddg": negate_ddg,
+        "device": device,
+    }
+    if uniprot_id is not None:
+        kwargs["uniprot_id"] = uniprot_id
+    if json_mapping_path is not None:
+        kwargs["json_mapping_path"] = str(json_mapping_path)
+    elif sifts_table is not None:
+        kwargs["sifts_table"] = str(sifts_table)
+    if pdb_path is not None:
+        kwargs["pdb_path"] = str(pdb_path)
+    if cache_dir is not None:
+        kwargs["cache_dir"] = str(cache_dir)
+
+    system = System(entities=[Protein(name=pdb_id, rep=list(sequence))])
+
+    logger(
+        f"[stability] SPURS on {pdb_id}_{chain}: {len(sequence)} residues, "
+        f"device={device}, negate_ddg={negate_ddg}"
+    )
+    model = SPURS(**kwargs)
+    model.build(system)
+
+    # rep_to_instance() materialises the wild-type instance the scan is
+    # defined relative to; SPURS compares every substitution against it.
+    instance = system.rep_to_instance()
+    scan_kwargs: dict[str, Any] = {}
+    if positions is not None:
+        scan_kwargs.update(entity=0, positions=list(positions))
+    wide = model.single_mutation_scan(instance, **scan_kwargs)
+
+    long = scan_to_long(wide)
+    scan = StabilityScan(
+        scores=long,
+        pdb_id=pdb_id,
+        chain=chain,
+        n_positions=int(long["uniprot_position"].nunique()),
+        n_mutants=len(long),
+        negate_ddg=negate_ddg,
+    )
+    logger(
+        f"[stability] {scan.n_mutants} substitutions at {scan.n_positions} positions"
+    )
+
+    if out_csv is not None:
+        scan.to_csv(out_csv)
+        logger(f"[stability] wrote {out_csv}")
+    return scan

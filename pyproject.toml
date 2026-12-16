@@ -62,6 +62,12 @@ evo = [
   "evedesign",
   "torch",
 ]
+# Potts-model fitting and structure comparison. plmc is a separate C binary
+# (https://github.com/debbiemarkslab/plmc), not a PyPI package; point
+# dualde.couplings at it with plmc_binary=.
+evcouplings = [
+  "evcouplings",
+]
 notebooks = [
   "jupyter",
   "ipykernel",
