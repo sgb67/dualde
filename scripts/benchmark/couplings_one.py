@@ -28,13 +28,28 @@ def main() -> int:
     ap.add_argument("--msa-dir", required=True)
     ap.add_argument("--sequences", required=True, help="targets.fasta")
     ap.add_argument("--run-dir", required=True)
-    ap.add_argument("--index", type=int, required=True, help="1-based (LSB_JOBINDEX)")
+    # Default to LSB_JOBINDEX rather than requiring the submitter to
+    # interpolate it. bsub takes its command as direct argv with no
+    # shell, so a literal "$LSB_JOBINDEX" in the command line arrives
+    # unexpanded and argparse rejects it -- silently costing a whole
+    # array before anyone notices.
+    ap.add_argument("--index", type=int,
+                    default=int(os.environ.get("LSB_JOBINDEX", 0) or 0),
+                    help="1-based manifest row; defaults to $LSB_JOBINDEX")
     ap.add_argument("--diff", type=int, default=25_000, help="target alignment depth")
+    ap.add_argument("--max-depth", type=int, default=100_000,
+                    help="flag and stop if the FILTERED alignment is still "
+                         "deeper than this (0 disables)")
     ap.add_argument("--plmc", required=True)
     ap.add_argument("--mmseqs", default="mmseqs")
     ap.add_argument("--cpu", type=int, default=int(os.environ.get("LSB_DJOB_NUMPROC", 4)))
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args()
+
+    if args.index < 1:
+        print("no --index given and LSB_JOBINDEX is unset or 0; "
+              "pass --index N for a single target", file=sys.stderr)
+        return 2
 
     import pandas as pd
 
@@ -80,7 +95,28 @@ def main() -> int:
     # 1. depth reduction -- without this the O(N^2 * L) reweighting dominates
     filtered = run_dir / f"{acc}_diff{args.diff}.a3m"
     if not filtered.is_file() or args.overwrite:
-        filter_a3m_diversity(a3m, filtered, diff=args.diff, mmseqs_binary=args.mmseqs)
+        filter_a3m_diversity(a3m, filtered, diff=args.diff,
+                             mmseqs_binary=args.mmseqs,
+                             warn_above=args.max_depth or 0)
+
+    # Stop rather than start a fit that will not finish. EVcouplings weights
+    # each sequence against every other, so cost grows with the SQUARE of
+    # depth: at 4x the limit the reweighting alone is 16x. A flagged target
+    # is a decision for a human -- lower --diff, or drop it -- not something
+    # to discover from an array task still running next week.
+    n_filtered = sum(1 for line in open(filtered, "rb") if line.startswith(b">"))
+    if args.max_depth and n_filtered > args.max_depth:
+        flag = run_dir / "TOO_DEEP"
+        flag.write_text(
+            f"{acc}: {n_filtered} sequences after --diff {args.diff}, "
+            f"above --max-depth {args.max_depth}\n"
+        )
+        print(f"FLAG {acc}: {n_filtered:,} sequences after filtering, above "
+              f"--max-depth {args.max_depth:,}. Reweighting is O(N^2 * L), so "
+              f"this is ~{(n_filtered/args.max_depth)**2:.1f}x the cost of the "
+              f"limit. Re-run with a smaller --diff, or raise --max-depth to "
+              f"accept it.", file=sys.stderr)
+        return 3
 
     # 2. a3m -> fixed-width focus alignment
     focus = run_dir / f"{acc}_focus.fasta"

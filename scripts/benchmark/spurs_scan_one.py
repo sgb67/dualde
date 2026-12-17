@@ -23,13 +23,25 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--sequences", required=True, help="targets.fasta")
-    ap.add_argument("--index", type=int, required=True, help="1-based row (LSB_JOBINDEX)")
+    # Default to LSB_JOBINDEX rather than requiring the submitter to
+    # interpolate it. bsub takes its command as direct argv with no
+    # shell, so a literal "$LSB_JOBINDEX" in the command line arrives
+    # unexpanded and argparse rejects it -- silently costing a whole
+    # array before anyone notices.
+    ap.add_argument("--index", type=int,
+                    default=int(os.environ.get("LSB_JOBINDEX", 0) or 0),
+                    help="1-based manifest row; defaults to $LSB_JOBINDEX")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--sifts", required=True)
     ap.add_argument("--cache-dir", default=None, help="SPURS weight cache")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args()
+
+    if args.index < 1:
+        print("no --index given and LSB_JOBINDEX is unset or 0; "
+              "pass --index N for a single target", file=sys.stderr)
+        return 2
 
     import pandas as pd
 

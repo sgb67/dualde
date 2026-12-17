@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import gzip
 from dataclasses import dataclass
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -466,6 +467,7 @@ def filter_a3m_diversity(
     diff: int = 25_000,
     max_seq_id: float = 0.99,
     min_coverage: float = 0.0,
+    warn_above: int = 100_000,
     mmseqs_binary: str = "mmseqs",
     logger: Callable[[str], None] = print,
 ) -> tuple[int, int]:
@@ -494,6 +496,14 @@ def filter_a3m_diversity(
         Drop sequences covering less than this fraction of the query. Left at
         0 by default because EVcouplings applies its own
         ``minimum_sequence_coverage`` afterwards.
+    warn_above
+        Warn if the filtered alignment is still deeper than this. ``diff`` is
+        a floor per alignment block rather than a total, so the result
+        overshoots it -- by 1.6-1.9x on the targets measured so far -- and a
+        very deep input can still come out large. Past about 100k sequences
+        the O(N^2) reweighting stops being worth waiting for, so this is the
+        point at which a human should look rather than the job quietly
+        running for days.
 
     Returns
     -------
@@ -546,4 +556,13 @@ def filter_a3m_diversity(
     tmp.replace(out_path)
     n_after = _count(out_path)
     logger(f"[couplings] kept {n_after:,} of {n_before:,} sequences")
+    if warn_above and n_after > warn_above:
+        warnings.warn(
+            f"{out_path.name} still has {n_after:,} sequences after filtering "
+            f"(above {warn_above:,}). Sequence reweighting is O(N^2 * L), so "
+            f"this will be roughly {(n_after / warn_above) ** 2:.1f}x the cost "
+            f"of a {warn_above:,}-sequence alignment. Lower diff (currently "
+            f"{diff:,}) if that is too slow.",
+            stacklevel=2,
+        )
     return n_before, n_after

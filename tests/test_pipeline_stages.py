@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pandas as pd
 import importlib.util
+import warnings
 
 import pytest
 
@@ -600,3 +601,54 @@ def test_filter_a3m_diversity_raises_on_bad_binary(tmp_path):
     with pytest.raises(RuntimeError, match="mmseqs filtera3m failed"):
         filter_a3m_diversity(a3m, tmp_path / "out.a3m",
                              mmseqs_binary="definitely-not-a-real-binary")
+
+
+def test_filter_warns_when_still_too_deep(tmp_path, monkeypatch):
+    """A filtered alignment above warn_above must be flagged, not run quietly."""
+    import dualde.couplings as C
+
+    out = tmp_path / "out.a3m"
+
+    class _Proc:
+        returncode = 0
+        stderr = ""
+
+    def fake_run(cmd, **kw):
+        # mmseqs would write the output; stand in for it
+        Path(cmd[3]).write_text("".join(f">s{i}\nMKVL\n" for i in range(5)))
+        return _Proc()
+
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    a3m = tmp_path / "in.a3m"
+    a3m.write_text("".join(f">s{i}\nMKVL\n" for i in range(9)))
+
+    with pytest.warns(UserWarning, match="still has 5 sequences after filtering"):
+        before, after = C.filter_a3m_diversity(
+            a3m, out, diff=2, warn_above=4, logger=lambda m: None
+        )
+    assert (before, after) == (9, 5)
+
+
+def test_filter_silent_when_within_limit(tmp_path, monkeypatch):
+    import subprocess
+
+    import dualde.couplings as C
+
+    class _Proc:
+        returncode = 0
+        stderr = ""
+
+    def fake_run(cmd, **kw):
+        Path(cmd[3]).write_text("".join(f">s{i}\nMKVL\n" for i in range(3)))
+        return _Proc()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    a3m = tmp_path / "in.a3m"; a3m.write_text(">q\nMKVL\n")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")      # any warning fails the test
+        C.filter_a3m_diversity(a3m, tmp_path / "o.a3m", warn_above=100,
+                               logger=lambda m: None)

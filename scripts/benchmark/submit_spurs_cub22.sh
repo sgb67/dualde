@@ -82,8 +82,11 @@ CMD=(bsub
         --out-dir   "$OUT_DIR"
         --cache-dir "$CACHE_DIR"
         --device    cuda
-        --index     '$LSB_JOBINDEX'
 )
+# NO --index here on purpose. bsub passes this as direct argv with no shell,
+# so a literal $LSB_JOBINDEX would arrive unexpanded and argparse would
+# reject every task. spurs_scan_one.py reads LSB_JOBINDEX from the
+# environment instead, which LSF does set inside the running task.
 [[ -n "$OVERWRITE" ]] && CMD+=("$OVERWRITE")
 
 echo "$N targets | queue $QUEUE | -G $GROUP | gpu num=1:gmem=$GMEM | at most $MAX_CONCURRENT at once"
