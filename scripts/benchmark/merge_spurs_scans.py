@@ -32,7 +32,10 @@ def main() -> int:
         parts, missing = [], []
         for _, r in grp.iterrows():
             f = scan_dir / f"{acc}_{r.chain}_spurs.csv"
-            (parts if f.is_file() and f.stat().st_size else missing).append(f)
+            if f.is_file() and f.stat().st_size:
+                parts.append((f, str(r.chain)))
+            else:
+                missing.append(f)
         if missing:
             print(f"{acc}: missing {len(missing)} of {len(grp)} chain scans "
                   f"({', '.join(m.name for m in missing)})")
@@ -40,20 +43,31 @@ def main() -> int:
             if not parts:
                 continue
 
-        frames = [pd.read_csv(f) for f in parts]
+        frames = []
+        for f, chain in parts:
+            df = pd.read_csv(f)
+            df["chain"] = chain
+            frames.append(df)
         merged = pd.concat(frames, ignore_index=True)
 
-        dup = merged.uniprot_position.duplicated()
-        overlap = sorted(set(merged.loc[dup, "uniprot_position"]))
-        if overlap:
-            # Disjoint ranges are the premise of merging; say so if violated
-            # rather than silently keeping an arbitrary one of two values.
-            print(f"{acc}: WARNING {len(overlap)} positions scored on more "
-                  f"than one chain, e.g. {overlap[:5]}; keeping the first")
-            merged = merged.drop_duplicates(subset=["mutant"], keep="first")
+        # Overlap means ONE POSITION scored on TWO CHAINS -- not a position
+        # appearing repeatedly, which every position does, once per
+        # substitution. Counting rows instead of chains flags all 241
+        # positions of a clean two-chain merge.
+        if len(frames) > 1:
+            n_chains = merged.groupby("uniprot_position")["chain"].nunique()
+            overlap = sorted(n_chains[n_chains > 1].index)
+            if overlap:
+                # Disjoint ranges are the premise of merging; say so if
+                # violated rather than silently keeping one of two values.
+                print(f"{acc}: WARNING {len(overlap)} positions scored on "
+                      f"more than one chain, e.g. {overlap[:5]}; keeping the "
+                      f"first")
+                merged = merged.drop_duplicates(subset=["mutant"], keep="first")
 
         merged = merged.sort_values(["uniprot_position", "subs"])
-        merged.to_csv(out_dir / f"{acc}_spurs.csv", index=False)
+        merged.drop(columns=["chain"]).to_csv(out_dir / f"{acc}_spurs.csv",
+                                              index=False)
         n_done += 1
         if len(parts) > 1:
             n_merged += 1
