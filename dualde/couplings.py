@@ -45,6 +45,7 @@ __all__ = [
     "A3MStats",
     "a3m_to_focus_alignment",
     "build_config",
+    "filter_a3m_diversity",
     "find_sample_config",
     "iter_a3m",
     "read_mutation_matrix",
@@ -127,9 +128,17 @@ def a3m_to_focus_alignment(
     Parameters
     ----------
     max_sequences
-        Optional hard cap, applied after conversion in file order. A blunt
-        instrument -- prefer EVcouplings' identity and coverage filters,
-        which choose *which* sequences to drop rather than truncating.
+        Optional hard cap, applied after conversion **in file order**. A
+        ColabFold a3m is ordered by the search, roughly by similarity to the
+        query, so truncating keeps the closest homologues and throws away the
+        diversity the coupling model depends on. It is here for quick tests
+        only.
+
+        To actually reduce depth, filter the a3m *before* calling this, with
+        :func:`filter_a3m_diversity`, which keeps the most diverse subset.
+        That matters at scale: EVcouplings' sequence reweighting is
+        O(N^2 * L), so an alignment of 10^5-10^6 sequences has to be reduced
+        before it can be fitted at all.
     """
     a3m_path, out_path = Path(a3m_path), Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -222,8 +231,8 @@ def build_config(
     sequence_id: str,
     alignment_file: str | Path,
     sequence_file: str | Path,
-    sifts_mapping_table: str | Path,
-    sifts_sequence_db: str | Path,
+    sifts_mapping_table: str | Path | None = None,
+    sifts_sequence_db: str | Path | None = None,
     plmc_binary: str | Path,
     jackhmmer_binary: str | Path = "jackhmmer",
     hmmbuild_binary: str | Path = "hmmbuild",
@@ -239,6 +248,7 @@ def build_config(
     max_num_hits: int = 25,
     distance_cutoff: float = 5.0,
     scoring_model: str = "skewnormal",
+    run_compare: bool = True,
     run_mutate: bool = True,
     cpu: int = 2,
     extra: dict[str, Any] | None = None,
@@ -268,9 +278,21 @@ def build_config(
     config: dict[str, Any] = read_config_file(str(find_sample_config(sample_config)))
 
     config["pipeline"] = "protein_monomer"
-    config["stages"] = ["align", "couplings", "compare"]
+    config["stages"] = ["align", "couplings"]
+    if run_compare:
+        config["stages"].append("compare")
     if run_mutate:
         config["stages"].append("mutate")
+
+    # compare is the only stage that needs SIFTS, and the only one that
+    # fetches structures. A run that only wants mutation effects -- the
+    # evolutionary axis of the deconvolution -- can skip it entirely, which
+    # also removes the network dependency.
+    if run_compare and (sifts_mapping_table is None or sifts_sequence_db is None):
+        raise ValueError(
+            "the compare stage needs sifts_mapping_table and sifts_sequence_db; "
+            "pass run_compare=False if you only need couplings and mutation effects"
+        )
 
     config["global"].update(
         prefix=str(prefix),
@@ -301,16 +323,17 @@ def build_config(
         protocol="standard", reuse_ecs=True, scoring_model=scoring_model
     )
 
-    config["compare"].update(
-        protocol="standard",
-        by_alignment=True,
-        pdb_ids=None,
-        max_num_structures=max_num_structures,
-        max_num_hits=max_num_hits,
-        distance_cutoff=distance_cutoff,
-        # no local PDB mirror: structures are fetched from RCSB on demand
-        pdb_mmtf_dir=None,
-    )
+    if run_compare:
+        config["compare"].update(
+            protocol="standard",
+            by_alignment=True,
+            pdb_ids=None,
+            max_num_structures=max_num_structures,
+            max_num_hits=max_num_hits,
+            distance_cutoff=distance_cutoff,
+            # no local PDB mirror: structures come from RCSB on demand
+            pdb_mmtf_dir=None,
+        )
 
     # The mutate stage supplies the evolutionary axis of the deconvolution.
     # With mutation_dataset_file left empty it still writes the full single
@@ -328,10 +351,17 @@ def build_config(
     if run_mutate:
         config["mutate"].update(protocol="standard", mutation_dataset_file=None)
 
+    # Null these rather than leaving them unset: the shipped sample config
+    # fills them with placeholder paths from whoever built it, and a stale
+    # path that happens to exist is worse than no path at all.
     config["databases"].update(
-        sifts_mapping_table=str(sifts_mapping_table),
-        sifts_sequence_db=str(sifts_sequence_db),
         pdb_mmtf_dir=None,
+        sifts_mapping_table=(
+            str(sifts_mapping_table) if sifts_mapping_table is not None else None
+        ),
+        sifts_sequence_db=(
+            str(sifts_sequence_db) if sifts_sequence_db is not None else None
+        ),
     )
 
     config["tools"].update(
@@ -427,3 +457,93 @@ def read_mutation_matrix(
     df["EVmutation"] = df["evo"]
     df["target_pos"] = pd.to_numeric(df["pos"], errors="coerce").astype("Int64")
     return df
+
+
+def filter_a3m_diversity(
+    a3m_path: str | Path,
+    out_path: str | Path,
+    *,
+    diff: int = 25_000,
+    max_seq_id: float = 0.99,
+    min_coverage: float = 0.0,
+    mmseqs_binary: str = "mmseqs",
+    logger: Callable[[str], None] = print,
+) -> tuple[int, int]:
+    """Reduce an a3m to its most diverse subset, keeping the query first.
+
+    Why this exists: EVcouplings weights each sequence by how many others sit
+    within ``theta`` identity of it, and that comparison is O(N^2 * L). At the
+    ~10^5-10^6 sequences an unfiltered ColabFold search returns, the weighting
+    alone dominates everything else in the pipeline, so depth has to come down
+    before fitting. Taking the first N sequences would bias the sample toward
+    close homologues, which is exactly the diversity the coupling model needs.
+
+    Uses ``mmseqs filtera3m`` rather than ``hhfilter``: EVcouplings' own
+    ``seqid_filter`` shells out to hhfilter, but the hhfilter in the
+    ``fold-bioinf`` module is built for CPU features these nodes do not have
+    and dies with SIGILL. mmseqs implements the same diversity filter.
+
+    Parameters
+    ----------
+    diff
+        Target depth. mmseqs keeps at least this many sequences per alignment
+        block, so the output is approximately, not exactly, this many.
+    max_seq_id
+        Drop sequences more identical than this to one already kept.
+    min_coverage
+        Drop sequences covering less than this fraction of the query. Left at
+        0 by default because EVcouplings applies its own
+        ``minimum_sequence_coverage`` afterwards.
+
+    Returns
+    -------
+    tuple[int, int]
+        Sequence counts before and after.
+    """
+    import shutil
+    import subprocess
+
+    a3m_path, out_path = Path(a3m_path), Path(out_path)
+    if not a3m_path.is_file():
+        raise FileNotFoundError(a3m_path)
+    binary = shutil.which(mmseqs_binary) or mmseqs_binary
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _count(p: Path) -> int:
+        n = 0
+        with open(p, "rb") as fh:
+            for line in fh:
+                n += line.startswith(b">")
+        return n
+
+    n_before = _count(a3m_path)
+    tmp = out_path.with_suffix(out_path.suffix + ".partial")
+    cmd = [
+        str(binary), "filtera3m", str(a3m_path), str(tmp),
+        "--diff", str(int(diff)),
+        "--max-seq-id", str(float(max_seq_id)),
+        "-v", "1",
+    ]
+    if min_coverage:
+        cmd += ["--cov", str(float(min_coverage))]
+
+    logger(f"[couplings] filtering {a3m_path.name}: {n_before:,} sequences -> ~{diff:,}")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"mmseqs filtera3m failed: could not run '{binary}' ({exc}). "
+            "mmseqs ships with the evedesign-spurs environment; pass "
+            "mmseqs_binary= if it is elsewhere."
+        ) from exc
+    if proc.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"mmseqs filtera3m failed (rc={proc.returncode}) on {a3m_path}:\n"
+            f"{proc.stderr.strip()[-2000:]}"
+        )
+    tmp.replace(out_path)
+    n_after = _count(out_path)
+    logger(f"[couplings] kept {n_after:,} of {n_before:,} sequences")
+    return n_before, n_after

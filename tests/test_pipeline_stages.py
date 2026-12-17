@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 
 import pandas as pd
+import importlib.util
+
 import pytest
 
 from dualde.align import count_a3m_sequences, read_fasta_records
@@ -526,3 +528,75 @@ def test_route_raises_when_no_source_is_in_the_graph(tmp_path):
             verbose=False,
             source_positions=[900, 999],
         )
+
+
+# --------------------------------------------------------------------
+# optional compare stage / depth reduction
+# --------------------------------------------------------------------
+
+#: build_config templates from EVcouplings' own shipped sample config, so
+#: these cannot run in an environment that lacks it (the SPURS env does).
+needs_evcouplings = pytest.mark.skipif(
+    importlib.util.find_spec("evcouplings") is None,
+    reason="evcouplings not installed in this environment",
+)
+
+
+def _config_kwargs(tmp_path):
+    aln = tmp_path / "aln.fasta"; aln.write_text(">q/1-4\nMKVL\n")
+    seq = tmp_path / "q.fasta";   seq.write_text(">q\nMKVL\n")
+    return dict(prefix=str(tmp_path / "q"), sequence_id="q",
+                alignment_file=aln, sequence_file=seq, plmc_binary="plmc")
+
+
+@needs_evcouplings
+def test_compare_can_be_skipped_without_sifts(tmp_path):
+    from dualde.couplings import build_config
+
+    cfg = build_config(run_compare=False, **_config_kwargs(tmp_path))
+    assert cfg["stages"] == ["align", "couplings", "mutate"]
+    # the sample config's placeholder SIFTS paths must not survive
+    assert cfg["databases"]["sifts_mapping_table"] is None
+    assert cfg["databases"]["sifts_sequence_db"] is None
+
+
+@needs_evcouplings
+def test_compare_requires_sifts_when_enabled(tmp_path):
+    from dualde.couplings import build_config
+
+    with pytest.raises(ValueError, match="run_compare=False"):
+        build_config(run_compare=True, **_config_kwargs(tmp_path))
+
+
+@needs_evcouplings
+def test_compare_enabled_keeps_stage_and_sifts(tmp_path):
+    from dualde.couplings import build_config
+
+    cfg = build_config(sifts_mapping_table="s.csv", sifts_sequence_db="s.fa",
+                       **_config_kwargs(tmp_path))
+    assert cfg["stages"] == ["align", "couplings", "compare", "mutate"]
+    assert cfg["databases"]["sifts_mapping_table"] == "s.csv"
+
+
+@needs_evcouplings
+def test_mutate_can_be_skipped(tmp_path):
+    from dualde.couplings import build_config
+
+    cfg = build_config(run_compare=False, run_mutate=False, **_config_kwargs(tmp_path))
+    assert cfg["stages"] == ["align", "couplings"]
+
+
+def test_filter_a3m_diversity_reports_missing_input(tmp_path):
+    from dualde.couplings import filter_a3m_diversity
+
+    with pytest.raises(FileNotFoundError):
+        filter_a3m_diversity(tmp_path / "nope.a3m", tmp_path / "out.a3m")
+
+
+def test_filter_a3m_diversity_raises_on_bad_binary(tmp_path):
+    from dualde.couplings import filter_a3m_diversity
+
+    a3m = tmp_path / "in.a3m"; a3m.write_text(">q\nMKVL\n>s1\nMKVI\n")
+    with pytest.raises(RuntimeError, match="mmseqs filtera3m failed"):
+        filter_a3m_diversity(a3m, tmp_path / "out.a3m",
+                             mmseqs_binary="definitely-not-a-real-binary")
