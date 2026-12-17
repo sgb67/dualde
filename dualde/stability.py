@@ -251,7 +251,19 @@ def run_spurs_scan(
     if cache_dir is not None:
         kwargs["cache_dir"] = str(cache_dir)
 
-    system = System(entities=[Protein(name=pdb_id, rep=list(sequence))])
+    # Two things evedesign is strict about here. The entity keyword is `id`,
+    # not `name` -- BiopolymerEntity takes (rep, id, first_index, ...). And
+    # `rep` must be a str or a numpy array of dtype "U1"; a list of single
+    # characters looks equivalent but fails in _rep_to_np_array. first_index
+    # stays at its default of 1 because `sequence` is the full UniProt
+    # sequence, and the scan reports uniprot_position against it.
+    # SPURS.build() resolves the UniProt accession as `self.uniprot_id or
+    # target.id`, so the entity id is the fallback when uniprot_id is not
+    # given. Naming the entity after the PDB would silently feed a PDB code
+    # into a UniProt lookup, so prefer the accession when we have one.
+    system = System(
+        entities=[Protein(id=(uniprot_id or pdb_id), rep=str(sequence))]
+    )
 
     logger(
         f"[stability] SPURS on {pdb_id}_{chain}: {len(sequence)} residues, "
